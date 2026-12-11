@@ -1,0 +1,181 @@
+/*
+ * كود قراءة نبضات القلب (BPM) ونسبة الأكسجين في الدم (SpO2)
+ * باستخدام بوردة ESP32 وحساس MAX30102 وإرسال البيانات عبر Serial بصيغة JSON
+ *
+ * التوصيلات (I2C):
+ * MAX30102 VIN  -> ESP32 3.3V
+ * MAX30102 GND  -> ESP32 GND
+ * MAX30102 SDA  -> ESP32 GPIO 21
+ * MAX30102 SCL  -> ESP32 GPIO 22
+ *
+ * المكتبات المطلوبة في Arduino IDE:
+ * - SparkFun MAX3010x Pulse and Proximity Sensor Library
+ */
+
+#include <Wire.h>
+#include "MAX30105.h"
+#include "spo2_algorithm.h"
+
+MAX30105 particleSensor;
+
+// أحجام المخازن المؤقتة للحسابات (50 عينة ≈ ثانيتان عند معدل 25 عينة/ثانية)
+#define BUFFER_SIZE 50
+
+#if defined(__AVR_ATmega328P__) || defined(__AVR_ATmega168__)
+uint16_t irBuffer[BUFFER_SIZE];
+uint16_t redBuffer[BUFFER_SIZE];
+#else
+uint32_t irBuffer[BUFFER_SIZE];
+uint32_t redBuffer[BUFFER_SIZE];
+#endif
+
+int32_t spo2;               // قيمة نسبة الأكسجين في الدم المحسوبة
+int8_t validSPO2;           // مؤشر صحة قراءة SpO2
+int32_t heartRate;          // قيمة نبضات القلب المحسوبة
+int8_t validHeartRate;      // مؤشر صحة قراءة النبض
+
+// متغيرات لتنعيم القراءات وتقليل التذبذب
+float smoothBPM = 0.0;
+float smoothSpO2 = 0.0;
+bool hasBaseline = false;
+
+// حد الأشعة تحت الحمراء للتأكد من وجود إصبع على الحساس
+const uint32_t FINGER_IR_THRESHOLD = 50000;
+
+unsigned long lastSendTime = 0;
+const unsigned long SEND_INTERVAL_MS = 1000; // إرسال قراءة كل ثانية
+
+void setup() {
+  Serial.begin(115200);
+  while (!Serial) {
+    delay(10);
+  }
+
+  // تهيئة منفذ I2C على أرجل ESP32 القياسية (SDA=21, SCL=22)
+  Wire.begin(21, 22);
+  Wire.setClock(400000); // سرعة 400kHz لقراءة أسرع وأكثر استقراراً
+
+  delay(500);
+
+  // محاولة تشغيل حساس MAX30102
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("{\"status\":\"error\",\"message\":\"تعذر العثور على حساس MAX30102. تأكد من التوصيلات والجهد 3.3V.\"}");
+    while (1) {
+      delay(1000);
+    }
+  }
+
+  // إعدادات الحساس الموصى بها لقياس النبض والأكسجين
+  byte ledBrightness = 60;  // سطوع الليد (0=إطفاء، 60=متوازن، 255=أقصى سطوع)
+  byte sampleAverage = 4;   // متوسط العينات لتقليل الضوضاء
+  byte ledMode = 2;       // 2 = Red + IR (مطلوب لحساب SpO2 و BPM)
+  int sampleRate = 100;   // معدل أخذ العينات في الثانية (100Hz)
+  int pulseWidth = 411;   // عرض النبضة (411us يعطي دقة 18-bit)
+  int adcRange = 4096;    // مدى المحول التناظري الرقمي
+
+  particleSensor.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+
+  Serial.println("{\"status\":\"ready\",\"message\":\"تم تشغيل حساس MAX30102 بنجاح. ضع إصبعك برفق على الحساس.\"}");
+}
+
+// دالة مساعدة لإرسال إطار JSON موحد إلى الويب سايت
+void sendTelemetry(int bpm, int spo2Val, bool fingerDetected, const char* note) {
+  Serial.print("{\"status\":\"ok\",");
+  Serial.print("\"finger\":");
+  Serial.print(fingerDetected ? "true" : "false");
+  Serial.print(",\"bpm\":");
+  Serial.print(bpm);
+  Serial.print(",\"spo2\":");
+  Serial.print(spo2Val);
+  Serial.print(",\"note\":\"");
+  Serial.print(note);
+  Serial.println("\"}");
+}
+
+void loop() {
+  // فحص سريع لوجود إصبع قبل جمع حزمة كاملة من العينات
+  uint32_t currentIR = particleSensor.getIR();
+
+  if (currentIR < FINGER_IR_THRESHOLD) {
+    // لا يوجد إصبع موضوع على الحساس
+    hasBaseline = false;
+    if (millis() - lastSendTime >= SEND_INTERVAL_MS) {
+      lastSendTime = millis();
+      sendTelemetry(0, 0, false, "يرجى وضع الإصبع برفق وثبات فوق الحساس وعدم تحريكه");
+    }
+    delay(50);
+    return;
+  }
+
+  // جمع BUFFER_SIZE من قراءات الأحمر (RED) والأشعة تحت الحمراء (IR)
+  for (byte i = 0; i < BUFFER_SIZE; i++) {
+    unsigned long startWait = millis();
+    while (particleSensor.available() == false) {
+      particleSensor.check();
+      if (millis() - startWait > 200) {
+        break; // حماية من التعليق في حال انقطاع الحساس
+      }
+    }
+
+    if (particleSensor.available()) {
+      redBuffer[i] = particleSensor.getRed();
+      irBuffer[i] = particleSensor.getIR();
+      particleSensor.nextSample();
+    } else {
+      redBuffer[i] = particleSensor.getRed();
+      irBuffer[i] = particleSensor.getIR();
+    }
+
+    // التحقق السريع إذا سحب المستخدم إصبعه أثناء التجميع
+    if (irBuffer[i] < FINGER_IR_THRESHOLD) {
+      if (millis() - lastSendTime >= SEND_INTERVAL_MS) {
+        lastSendTime = millis();
+        sendTelemetry(0, 0, false, "تم رفع الإصبع أثناء القياس، يرجى الثبات");
+      }
+      return;
+    }
+  }
+
+  // حساب نبضات القلب ونسبة الأكسجين باستخدام خوارزمية Maxim المدمجة
+  maxim_heart_rate_and_oxygen_saturation(
+    irBuffer,
+    BUFFER_SIZE,
+    redBuffer,
+    &spo2,
+    &validSPO2,
+    &heartRate,
+    &validHeartRate
+  );
+
+  // التحقق من واقعية القيم وتطبيق تنعيم (EMA) لمنع القفزات المفاجئة
+  bool bpmReasonable = (validHeartRate == 1) && (heartRate >= 38 && heartRate <= 210);
+  bool spo2Reasonable = (validSPO2 == 1) && (spo2 >= 70 && spo2 <= 100);
+
+  if (bpmReasonable && spo2Reasonable) {
+    if (!hasBaseline) {
+      smoothBPM = (float)heartRate;
+      smoothSpO2 = (float)spo2;
+      hasBaseline = true;
+    } else {
+      // معامل التنعيم 0.35 يوازن بين الاستجابة السريعة والثبات
+      smoothBPM = (0.35f * (float)heartRate) + (0.65f * smoothBPM);
+      smoothSpO2 = (0.35f * (float)spo2) + (0.65f * smoothSpO2);
+    }
+
+    if (millis() - lastSendTime >= SEND_INTERVAL_MS) {
+      lastSendTime = millis();
+      int finalBPM = (int)round(smoothBPM);
+      int finalSpO2 = (int)round(smoothSpO2);
+      if (finalSpO2 > 100) finalSpO2 = 100;
+      sendTelemetry(finalBPM, finalSpO2, true, "قراءة مستقرة");
+    }
+  } else {
+    // في حال كانت الإشارة بحاجة لمزيد من الاستقرار أو الثبات
+    if (millis() - lastSendTime >= SEND_INTERVAL_MS) {
+      lastSendTime = millis();
+      int fallbackBPM = hasBaseline ? (int)round(smoothBPM) : 0;
+      int fallbackSpO2 = hasBaseline ? (int)round(smoothSpO2) : 0;
+      sendTelemetry(fallbackBPM, fallbackSpO2, true, "جاري معايرة الإشارة... يرجى إبقاء اليد ساكنة");
+    }
+  }
+}
